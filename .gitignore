@@ -1,0 +1,18 @@
+# Compiled
+*.class
+
+# Binaries & models (large files, downloaded/built by setup)
+*.bin
+*.exe
+*.dll
+
+# whisper.cpp source (cloned by setup)
+whisper.cpp/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Claude
+.claude/
