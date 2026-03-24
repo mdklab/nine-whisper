@@ -1,7 +1,6 @@
 import javax.swing.*;
 import javax.swing.border.*;
 import java.awt.*;
-import java.awt.datatransfer.*;
 import java.awt.event.*;
 import java.io.*;
 import java.util.ArrayList;
@@ -15,9 +14,10 @@ public class NineWhisper {
     private JButton recordEnBtn, recordRuBtn, stopBtn;
     private JLabel statusLabel, lastTextLabel;
     private Process streamProcess;
+    private Process typeTextProcess;
+    private OutputStreamWriter typeTextWriter;
     private Thread readerThread;
     private volatile boolean recording = false;
-    private Robot robot;
 
     // Config
     private String whisperExe;
@@ -44,10 +44,55 @@ public class NineWhisper {
         });
     }
 
-    public NineWhisper() throws AWTException {
-        robot = new Robot();
+    public NineWhisper() {
         loadConfig();
+        compileTypeText();
+        startTypeTextProcess();
         createUI();
+    }
+
+    private void compileTypeText() {
+        File exe = new File("TypeText.exe");
+        File src = new File("TypeText.cs");
+        if (exe.exists() && exe.lastModified() >= src.lastModified()) return;
+
+        // Find csc.exe from .NET Framework
+        String csc = System.getenv("SystemRoot") + "\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
+        if (!new File(csc).exists()) {
+            csc = System.getenv("SystemRoot") + "\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe";
+        }
+        if (!new File(csc).exists()) {
+            System.err.println("Warning: csc.exe not found, TypeText.exe must be pre-compiled");
+            return;
+        }
+        System.out.println("Compiling TypeText.cs...");
+        try {
+            Process p = new ProcessBuilder(csc, "/nologo", "/optimize", "/target:winexe", "/out:TypeText.exe", "TypeText.cs")
+                    .redirectErrorStream(true).start();
+            String output = new String(p.getInputStream().readAllBytes());
+            int code = p.waitFor();
+            if (code != 0) {
+                System.err.println("TypeText.cs compilation failed:\n" + output);
+            }
+        } catch (Exception e) {
+            System.err.println("Failed to compile TypeText.cs: " + e.getMessage());
+        }
+    }
+
+    private void startTypeTextProcess() {
+        File exe = new File("TypeText.exe");
+        if (!exe.exists()) {
+            System.err.println("TypeText.exe not found - falling back to clipboard paste");
+            return;
+        }
+        try {
+            typeTextProcess = new ProcessBuilder(exe.getAbsolutePath()).start();
+            typeTextWriter = new OutputStreamWriter(typeTextProcess.getOutputStream(), "UTF-8");
+        } catch (IOException e) {
+            System.err.println("Failed to start TypeText.exe: " + e.getMessage());
+            typeTextProcess = null;
+            typeTextWriter = null;
+        }
     }
 
     private void loadConfig() {
@@ -125,6 +170,11 @@ public class NineWhisper {
         frame.setLocation(screen.width - 400, 20);
 
         frame.setVisible(true);
+
+        // Clean up TypeText process on exit
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (typeTextProcess != null) typeTextProcess.destroyForcibly();
+        }));
     }
 
     private JButton styledButton(String text, Color bg) {
@@ -299,8 +349,8 @@ public class NineWhisper {
 
         if (delta.isEmpty()) return;
 
-        // Filter out whisper hallucinations (repeated patterns, common noise)
-        if (isHallucination(delta)) {
+        // Filter out whisper hallucinations - check both delta and full text
+        if (isHallucination(delta) || isHallucination(fullText)) {
             System.out.println("[skip hallucination] " + delta);
             return;
         }
@@ -318,38 +368,29 @@ public class NineWhisper {
     }
 
     private void pasteText(String text) {
-        Clipboard clip = Toolkit.getDefaultToolkit().getSystemClipboard();
-
-        // Save original clipboard contents
-        Transferable oldContents = null;
-        try {
-            oldContents = clip.getContents(null);
-        } catch (Exception e) {
-            System.err.println("Could not read clipboard: " + e.getMessage());
-        }
-
-        // Set our text and paste
-        clip.setContents(new StringSelection(text), null);
-        robot.delay(30);
-
-        robot.keyPress(KeyEvent.VK_CONTROL);
-        robot.keyPress(KeyEvent.VK_V);
-        robot.keyRelease(KeyEvent.VK_V);
-        robot.keyRelease(KeyEvent.VK_CONTROL);
-        robot.delay(100);
-
-        // Restore original clipboard after a short delay
-        final Transferable toRestore = oldContents;
-        if (toRestore != null) {
-            new Thread(() -> {
-                try {
-                    Thread.sleep(300);
-                    clip.setContents(toRestore, null);
-                } catch (Exception e) {
-                    // Clipboard might be locked, ignore
+        if (typeTextWriter != null) {
+            try {
+                typeTextWriter.write(text);
+                typeTextWriter.write('\n');
+                typeTextWriter.flush();
+                return;
+            } catch (IOException e) {
+                System.err.println("TypeText write failed: " + e.getMessage());
+                // Restart TypeText process and retry once
+                startTypeTextProcess();
+                if (typeTextWriter != null) {
+                    try {
+                        typeTextWriter.write(text);
+                        typeTextWriter.write('\n');
+                        typeTextWriter.flush();
+                        return;
+                    } catch (IOException e2) {
+                        System.err.println("TypeText retry failed: " + e2.getMessage());
+                    }
                 }
-            }, "clipboard-restore").start();
+            }
         }
+        System.err.println("TypeText unavailable, text not typed: " + text);
     }
 
     private void stopRecording() {
